@@ -28,11 +28,12 @@ jobs:
           cache-dependency-path: |
             requirements_common.txt
             requirements_test.txt
+            homeassistant_constraints.txt
 
       - name: Install requirements
         run: |
           python3 -m pip install -r requirements_common.txt
-          python3 -m pip install -r requirements_test.txt
+          python3 -m pip install -r requirements_test.txt -c homeassistant_constraints.txt
 
       - name: Run tests
         run: python3 -m pytest --cov=custom_components.smobot --cov-report=term-missing
