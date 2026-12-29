@@ -1,0 +1,12 @@
+{
+  "domain": "smobot",
+  "name": "Smobot",
+  "codeowners": ["@gfisbeck"],
+  "config_flow": true,
+  "documentation": "https://github.com/smobot-community/ha-smobot",
+  "integration_type": "device",
+  "iot_class": "local_polling",
+  "issue_tracker": "https://github.com/smobot-community/ha-smobot/issues",
+  "requirements": ["pysmobot==0.1.1"],
+  "version": "0.1.0"
+}

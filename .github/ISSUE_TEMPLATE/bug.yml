@@ -1,0 +1,36 @@
+name: Bug report
+description: Report a problem with the Smobot integration
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        This project is unofficial and not affiliated with IOT Controls. Please don't include
+        anything you're not comfortable sharing publicly (your Smobot's host/IP is fine to
+        redact).
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened?
+      description: What did you expect instead?
+    validations:
+      required: true
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Diagnostics
+      description: >
+        Download diagnostics from the integration's device page
+        (Settings → Devices & services → Smobot → ⋮ → Download diagnostics) and attach it here.
+  - type: input
+    id: ha-version
+    attributes:
+      label: Home Assistant version
+    validations:
+      required: true
+  - type: input
+    id: integration-version
+    attributes:
+      label: Smobot integration version
+    validations:
+      required: true

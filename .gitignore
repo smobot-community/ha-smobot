@@ -1,0 +1,13 @@
+__pycache__/
+*.pyc
+.venv/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+.DS_Store
+
+# Local Home Assistant dev instance (scripts/develop), except the committed configuration.yaml
+config/*
+!config/configuration.yaml

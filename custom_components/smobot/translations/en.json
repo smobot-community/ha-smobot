@@ -1,0 +1,35 @@
+{
+    "config": {
+        "step": {
+            "user": {
+                "description": "Enter the Smobot's IP address or hostname on your local network. Reserve this address in your router's DHCP settings so it doesn't change.",
+                "data": {
+                    "host": "Host or IP address"
+                }
+            }
+        },
+        "error": {
+            "cannot_connect": "Can't connect to a Smobot at this address.",
+            "invalid_response": "That address answered, but not with a Smobot status - check the IP address."
+        },
+        "abort": {
+            "already_configured": "This Smobot is already configured.",
+            "reconfigure_successful": "Updated the Smobot's address."
+        }
+    },
+    "options": {
+        "step": {
+            "init": {
+                "description": "Advanced polling settings. The defaults work for most setups.",
+                "data": {
+                    "poll_interval": "Poll interval (seconds)",
+                    "offline_window": "Offline window (seconds)"
+                },
+                "data_description": {
+                    "poll_interval": "How often to ask the Smobot for a status update.",
+                    "offline_window": "How long to tolerate failed polls before marking the Smobot offline. The device's own web server can reset a connection if something else is also talking to it, so this should stay well above the poll interval."
+                }
+            }
+        }
+    }
+}
