@@ -20,7 +20,7 @@ ignore = [
 # Plain `assert`, untyped/unused fixture params, and terse docstrings are normal
 # pytest style - the production-code rules above still apply everywhere else.
 "conftest.py" = ["ANN001", "ARG001"]
-"tests/*.py" = ["S101", "ARG001", "ANN001", "ANN201", "D401"]
+"tests/*.py" = ["S101", "ARG001", "ANN001", "ANN201", "D", "E501", "PLR2004"]
 
 [lint.flake8-pytest-style]
 fixture-parentheses = false
