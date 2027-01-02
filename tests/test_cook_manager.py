@@ -561,3 +561,295 @@ def test_food_alerts_skip_cleanly_when_driving_probe_missing(
     events = mgr.process_status(t0, make_status(grl=225, set=225, **kwargs))
     assert alerts_raised(events, "food_approaching") == []
     assert alerts_raised(events, "food_done") == []
+
+
+# --- 1b: fire dying only clears on a real recovery --------------------------------
+
+
+def _fall_until_fire_dying(
+    mgr: CookManager, t0: datetime, minutes: int = 14
+) -> datetime:
+    """Fall for `minutes`, raising fire_dying partway through; return the next `t`."""
+    t = t0
+    grl = 225
+    events: list = []
+    for _ in range(int(timedelta(minutes=minutes) / STEP)):
+        events.extend(
+            mgr.process_status(t, make_status(grl=grl, set=225, dpr=95, ds=1))
+        )
+        grl -= 1
+        t += STEP
+    assert len(alerts_raised(events, "fire_dying")) == 1
+    return t
+
+
+def test_fire_dying_does_not_reclear_on_minor_drift() -> None:
+    """Before the fix, clearing as soon as grl wasn't below the 10-min-ago value let
+    1°F of drift on a cold grill repeatedly clear and re-raise this."""
+    mgr, t0 = started()
+    t = _fall_until_fire_dying(mgr, t0)
+    low = 225 - int(timedelta(minutes=14) / STEP) + 1  # last grl value actually fed
+
+    drift_events: list = []
+    for i in range(int(timedelta(minutes=10) / STEP)):
+        grl = low + (1 if i % 2 else 0)  # oscillate by 1F, never recovering
+        drift_events.extend(
+            mgr.process_status(t, make_status(grl=grl, set=225, dpr=95, ds=1))
+        )
+        t += STEP
+    assert alerts_raised(drift_events, "fire_dying") == []
+    assert alerts_cleared(drift_events, "fire_dying") == []
+
+
+def test_fire_dying_clears_on_10f_recovery_from_the_low() -> None:
+    mgr, t0 = started()
+    t = _fall_until_fire_dying(mgr, t0)
+    low = 225 - int(timedelta(minutes=14) / STEP) + 1  # last grl value actually fed
+
+    flat = mgr.process_status(t, make_status(grl=low, set=225, dpr=95, ds=1))
+    assert alerts_cleared(flat, "fire_dying") == []
+
+    recovered = mgr.process_status(
+        t + STEP, make_status(grl=low + 10, set=225, dpr=95, ds=1)
+    )
+    assert len(alerts_cleared(recovered, "fire_dying")) == 1
+
+
+def test_fire_dying_clears_when_pit_recovers_near_set_point() -> None:
+    """Clears via the set-point-relative measure well short of a 10F recovery from
+    the low - the low (~205) only just crossed the raise threshold (set - 25)."""
+    mgr, t0 = started()
+    t = t0
+    grl = 225
+    events: list = []
+    n = int(timedelta(minutes=14) / STEP)
+    for i in range(n):
+        events.extend(
+            mgr.process_status(t, make_status(grl=grl, set=225, dpr=95, ds=1))
+        )
+        if i % 8 == 7:  # a steady decline - about 1F every 40s
+            grl -= 1
+        t += STEP
+    assert len(alerts_raised(events, "fire_dying")) == 1
+
+    # 211 > set point (225) - 15 = 210, but nowhere near low + 10 (the low only
+    # reached ~205, so low + 10 = 215 > 211).
+    recovered = mgr.process_status(t, make_status(grl=211, set=225, dpr=95, ds=1))
+    assert len(alerts_cleared(recovered, "fire_dying")) == 1
+
+
+# --- 1c: user-facing text says "Probe 1"/"Probe 2", never fd1/fd2 -----------------
+
+
+def test_food_done_message_says_check_for_tenderness() -> None:
+    mgr, t0 = started(target_f=195, driving_probe="fd1")
+    events = mgr.process_status(t0, make_status(fd1=196, grl=225, set=225))
+    raised = alerts_raised(events, "food_done")
+    assert len(raised) == 1
+    assert raised[0].message == "Probe 1 reached 195°F. Check for tenderness."
+
+
+@pytest.mark.parametrize(
+    ("probe_id", "label"), [("fd1", "Probe 1"), ("fd2", "Probe 2")]
+)
+def test_food_probe_lost_message_uses_probe_label(probe_id: str, label: str) -> None:
+    mgr, t0 = started(driving_probe=probe_id)
+    mgr.process_status(t0, make_status(grl=225, set=225, **{probe_id: 100}))
+    events = run(
+        mgr, t0 + STEP, timedelta(seconds=35), grl=225, set=225, **{probe_id: 999}
+    )
+    lost = alerts_raised(events, f"food_probe_lost_{probe_id}")
+    assert len(lost) == 1
+    assert lost[0].message == f"{label} reading lost."
+
+
+def test_probe_moved_message_uses_probe_label() -> None:
+    mgr, t0 = started(target_f=195, driving_probe="fd2")
+    mgr.process_status(t0, make_status(fd1=201, grl=225, set=225))
+    events = mgr.process_status(
+        t0 + timedelta(seconds=10), make_status(fd1=160, grl=225, set=225)
+    )
+    moved = [e for e in events if isinstance(e, ProbeEvent) and e.kind == "moved"]
+    assert len(moved) == 1
+    assert moved[0].message.startswith("Probe 1 ")
+
+
+def test_frozen_center_message_uses_probe_label() -> None:
+    mgr, t0 = started()
+    events = run(mgr, t0, timedelta(minutes=30), fd1=31, grl=225, set=225)
+    frozen = [
+        e for e in events if isinstance(e, ProbeEvent) and e.kind == "frozen_center"
+    ]
+    assert len(frozen) == 1
+    assert frozen[0].message.startswith("Probe 1 ")
+
+
+# --- 1d: changing the driving probe or target mid-cook ---------------------------
+
+
+def test_set_driving_probe_rejects_unknown_probe() -> None:
+    mgr, t0 = started()
+    with pytest.raises(ValueError, match="fd9"):
+        mgr.set_driving_probe(t0, "fd9")
+
+
+def test_set_driving_probe_is_a_noop_if_unchanged() -> None:
+    mgr, t0 = started(driving_probe="fd1")
+    assert mgr.set_driving_probe(t0, "fd1") == []
+
+
+def test_set_target_is_a_noop_if_unchanged() -> None:
+    mgr, t0 = started(target_f=195)
+    assert mgr.set_target(t0, 195) == []
+
+
+def test_set_driving_probe_clears_an_alert_that_no_longer_applies() -> None:
+    """The wrap scenario: probe 2 was driving and near target; after the wrap the
+    warmer probe is 1, and approaching/done must track probe 1 instead."""
+    mgr, t0 = started(target_f=195, driving_probe="fd2")
+    mgr.process_status(t0, make_status(fd1=150, fd2=190, grl=225, set=225))
+    assert "food_approaching" in mgr.active_alerts
+
+    events = mgr.set_driving_probe(t0 + STEP, "fd1")
+    assert len(alerts_cleared(events, "food_approaching")) == 1
+    assert "food_approaching" not in mgr.active_alerts
+
+
+def test_set_driving_probe_immediately_raises_if_new_probe_already_qualifies() -> None:
+    mgr, t0 = started(target_f=195, driving_probe="fd2")
+    mgr.process_status(t0, make_status(fd1=196, fd2=100, grl=225, set=225))
+    events = mgr.set_driving_probe(t0 + STEP, "fd1")
+    assert len(alerts_raised(events, "food_done")) == 1
+
+
+def test_set_target_rearms_done_when_raised_mid_cook() -> None:
+    mgr, t0 = started(target_f=195)
+    mgr.process_status(t0, make_status(fd1=196, grl=225, set=225))
+    assert "food_done" in mgr.active_alerts
+
+    events = mgr.set_target(t0 + STEP, 205)
+    assert len(alerts_cleared(events, "food_done")) == 1
+    assert "food_done" not in mgr.active_alerts
+
+
+# --- 1e: "meat off?" can be asked again later -------------------------------------
+
+
+def test_meat_off_prompt_fires_again_after_10min_but_not_sooner() -> None:
+    mgr, t0 = started(target_f=195)
+    mgr.process_status(t0, make_status(fd1=186, grl=225, set=225))
+
+    def lid_drop(at: datetime) -> list:
+        # Seed the 30s lid-drop window with a recent high reading first - by
+        # itself, the long gap since the last call would leave no recent peak to
+        # drop from.
+        mgr.process_status(
+            at - timedelta(seconds=10), make_status(fd1=186, grl=225, set=225)
+        )
+        return mgr.process_status(at, make_status(fd1=186, grl=205, set=225))
+
+    def settle(at: datetime) -> None:
+        mgr.process_status(at, make_status(fd1=186, grl=225, set=225))
+
+    def meat_off_prompts(events: list) -> list:
+        return [e for e in events if isinstance(e, Prompt) and e.key == "meat_off"]
+
+    t = t0 + timedelta(seconds=10)
+    assert len(meat_off_prompts(lid_drop(t))) == 1  # first prompt, used up at an
+    # earlier tenderness check in the real cook (notes/phase3-wiring-brief.md 1e)
+
+    t += timedelta(minutes=6)  # let lid-opening suppression lift before the next drop
+    settle(t)
+    t += timedelta(minutes=3)  # 9 min since the last prompt: too soon
+    assert meat_off_prompts(lid_drop(t)) == []
+
+    t += timedelta(minutes=6)
+    settle(t)
+    t += timedelta(minutes=3)  # 18 min since the last prompt: allowed again
+    assert len(meat_off_prompts(lid_drop(t))) == 1
+
+
+# --- 1f: save and restore ----------------------------------------------------------
+
+
+def test_to_dict_from_dict_roundtrip_preserves_phase_and_cook_details() -> None:
+    mgr, t0 = started(target_f=195, driving_probe="fd2")
+    mgr.process_status(t0, make_status(fd1=100, fd2=186, grl=225, set=225))
+
+    restored = CookManager.from_dict(mgr.to_dict())
+    assert restored.phase is Phase.COOKING
+    assert "food_approaching" in restored.active_alerts
+
+
+def test_from_dict_restores_active_alerts_without_reemitting_them() -> None:
+    mgr, t0 = started()
+    events = run(mgr, t0, timedelta(seconds=65), ds=0, grl=225, set=225)
+    assert len(alerts_raised(events, "not_controlling")) == 1
+
+    restored = CookManager.from_dict(mgr.to_dict())
+    assert "not_controlling" in restored.active_alerts
+
+    # The still-failing condition must not re-raise what's already known to be
+    # active - no duplicate notification for something the user already saw.
+    more = restored.process_status(
+        t0 + timedelta(seconds=70), make_status(ds=0, grl=225, set=225)
+    )
+    assert alerts_raised(more, "not_controlling") == []
+
+    # But it still clears normally once the real condition clears.
+    cleared = restored.process_status(
+        t0 + timedelta(seconds=75), make_status(ds=1, grl=225, set=225)
+    )
+    assert len(alerts_cleared(cleared, "not_controlling")) == 1
+
+
+def test_from_dict_restores_the_fire_dying_low_point() -> None:
+    mgr, t0 = started()
+    t = _fall_until_fire_dying(mgr, t0)
+    low = 225 - int(timedelta(minutes=14) / STEP) + 1  # last grl value actually fed
+
+    data = mgr.to_dict()
+    assert data["fire_dying_low_f"] == low
+    restored = CookManager.from_dict(data)
+    assert "fire_dying" in restored.active_alerts
+
+    # Without the persisted low point, any small rise could look like a 10F
+    # recovery. It must take a real 10F rise from the *actual* low to clear.
+    not_enough = restored.process_status(
+        t, make_status(grl=low + 5, set=225, dpr=95, ds=1)
+    )
+    assert alerts_cleared(not_enough, "fire_dying") == []
+    enough = restored.process_status(
+        t + STEP, make_status(grl=low + 10, set=225, dpr=95, ds=1)
+    )
+    assert len(alerts_cleared(enough, "fire_dying")) == 1
+
+
+def test_from_dict_falls_back_to_idle_on_an_unknown_phase() -> None:
+    restored = CookManager.from_dict({"phase": "not-a-real-phase"})
+    assert restored.phase is Phase.IDLE
+    assert restored.active_alerts == frozenset()
+
+
+def test_from_dict_falls_back_to_idle_on_empty_data() -> None:
+    restored = CookManager.from_dict({})
+    assert restored.phase is Phase.IDLE
+
+
+def test_offline_window_is_configurable() -> None:
+    mgr = CookManager(offline_window=timedelta(seconds=30))
+    mgr.start_cook(T0, meat="ribs", target_f=195)
+    mgr.meat_on(T0)
+    mgr.process_status(T0, make_status())
+    events = mgr.process_poll_failure(T0 + timedelta(seconds=31))
+    assert len(alerts_raised(events, "offline")) == 1
+
+
+def test_from_dict_uses_the_passed_offline_window_not_a_saved_one() -> None:
+    mgr, t0 = started()
+    restored = CookManager.from_dict(
+        mgr.to_dict(), offline_window=timedelta(seconds=30)
+    )
+    restored.process_status(t0, make_status())
+    events = restored.process_poll_failure(t0 + timedelta(seconds=31))
+    assert len(alerts_raised(events, "offline")) == 1

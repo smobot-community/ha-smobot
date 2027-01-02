@@ -13,14 +13,17 @@ Rules are from notes/alerts.md, revised Dec 29, 2026 from two logged real cooks.
 
 from __future__ import annotations
 
+import logging
 from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from enum import StrEnum
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from pysmobot import SmobotStatus
+
+_LOGGER = logging.getLogger(__name__)
 
 # --- Constants (see notes/alerts.md for the evidence behind each) ----------------
 
@@ -44,6 +47,11 @@ FIRE_DYING_DAMPER_PCT = 90
 # Not in notes/alerts.md - added so a single noisy sample in the 10-minute trend
 # comparison can't flip the alert on its own; the condition must hold briefly first.
 FIRE_DYING_CONFIRM = timedelta(minutes=2)
+# notes/phase3-wiring-brief.md 1b: clearing as soon as the pit isn't lower than 10
+# minutes ago let 1°F of drift on a cold grill repeatedly clear and re-raise this.
+# Now it clears only once the pit has really recovered, by either measure.
+FIRE_DYING_CLEAR_ABOVE_SETPOINT_DELTA_F = 15
+FIRE_DYING_CLEAR_RECOVERY_DELTA_F = 10
 
 FOOD_APPROACHING_DELTA_F = 10
 FOOD_APPROACHING_CLEAR_DELTA_F = 15
@@ -68,9 +76,25 @@ FROZEN_CENTER_LOW_F = 30
 FROZEN_CENTER_HIGH_F = 34
 FROZEN_CENTER_DURATION = timedelta(minutes=30)
 
+# notes/phase3-wiring-brief.md 1e: used up by an earlier tenderness check, the
+# original one-shot-per-cook prompt never fired again when the meat really came
+# off. Allowed again at a later lid opening, this long after the last prompt.
+MEAT_OFF_REPROMPT_WINDOW = timedelta(minutes=10)
+
 _HISTORY_MAX_AGE = FIRE_DYING_WINDOW + timedelta(minutes=1)
 
 DAMPER_FAULT_BIT = 512
+
+_PROBE_LABELS = {"fd1": "Probe 1", "fd2": "Probe 2"}
+
+
+def _probe_label(probe_id: str) -> str:
+    """User-facing probe name - notes/phase3-wiring-brief.md 1c: never fd1/fd2."""
+    return _PROBE_LABELS.get(probe_id, probe_id)
+
+
+# Bump if the to_dict()/from_dict() schema changes incompatibly.
+_STATE_VERSION = 1
 
 
 class Phase(StrEnum):
@@ -213,6 +237,10 @@ class _ProbeState:
     lost_active: bool = False
     band_entry_at: datetime | None = None
     frozen_center_fired: bool = False
+    last_value: int | None = None
+    """Latest reading (None included), for re-evaluating alerts between polls -
+    e.g. when `set_driving_probe`/`set_target` are called from a service, not a
+    status update."""
 
     def reset_for_new_cook(self) -> None:
         self.history.reset()
@@ -221,6 +249,7 @@ class _ProbeState:
         self.lost_active = False
         self.band_entry_at = None
         self.frozen_center_fired = False
+        self.last_value = None
 
 
 _PIT_ALERT_ATTRS = (
@@ -244,8 +273,9 @@ class CookManager:
     or a log line without re-deriving what's new.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, *, offline_window: timedelta = OFFLINE_WINDOW) -> None:
         """Start idle, with no cook in progress."""
+        self._offline_window = offline_window
         self._phase = Phase.IDLE
 
         # Cook session metadata
@@ -257,7 +287,7 @@ class CookManager:
         self._rest_dropping_threshold_f = DEFAULT_REST_DROPPING_THRESHOLD_F
         self._manual_mode = False
         self._meat_on_prompted = False
-        self._meat_off_prompted = False
+        self._last_meat_off_prompt_at: datetime | None = None
 
         # Device connectivity (persists across cooks)
         self._last_success: datetime | None = None
@@ -285,6 +315,7 @@ class CookManager:
         self._pit_too_cold_active = False
         self._fire_dying_timer = _ConditionTimer()
         self._fire_dying_active = False
+        self._fire_dying_low: float | None = None
         self._food_approaching_active = False
         self._food_done_active = False
         self._rest_dropping_timer = _ConditionTimer()
@@ -452,7 +483,7 @@ class CookManager:
             return events
 
         elapsed = at - self._last_success
-        if not self._offline_active and elapsed >= OFFLINE_WINDOW:
+        if not self._offline_active and elapsed >= self._offline_window:
             self._offline_active = True
             level = (
                 AlertLevel.PASSIVE if self._phase is Phase.IDLE else AlertLevel.CRITICAL
@@ -524,18 +555,20 @@ class CookManager:
             events.append(
                 Prompt("meat_on", "The pit has settled at set point - meat on?", at)
             )
-        elif self._phase is Phase.COOKING and not self._meat_off_prompted:
+        elif self._phase is Phase.COOKING and (
+            self._last_meat_off_prompt_at is None
+            or (at - self._last_meat_off_prompt_at) >= MEAT_OFF_REPROMPT_WINDOW
+        ):
             value = status.food1_f if self._driving_probe == "fd1" else status.food2_f
             if (
                 self._target_f is not None
                 and value is not None
                 and value >= self._target_f - FOOD_APPROACHING_DELTA_F
             ):
-                self._meat_off_prompted = True
+                self._last_meat_off_prompt_at = at
+                label = _probe_label(self._driving_probe)
                 events.append(
-                    Prompt(
-                        "meat_off", "The driving probe is near target - meat off?", at
-                    )
+                    Prompt("meat_off", f"{label} is near target - meat off?", at)
                 )
         return events
 
@@ -686,6 +719,7 @@ class CookManager:
         elapsed = self._fire_dying_timer.update(at, dying_condition)
         if not self._fire_dying_active and elapsed >= FIRE_DYING_CONFIRM:
             self._fire_dying_active = True
+            self._fire_dying_low = grl
             events.append(
                 AlertRaised(
                     "fire_dying",
@@ -695,10 +729,22 @@ class CookManager:
                     at,
                 )
             )
-        elif self._fire_dying_active and not falling:
-            self._fire_dying_active = False
-            self._fire_dying_timer.reset()
-            events.append(AlertCleared("fire_dying", "Pit is rising again.", at))
+        elif self._fire_dying_active:
+            if self._fire_dying_low is None or grl < self._fire_dying_low:
+                self._fire_dying_low = grl
+            # 1b: clearing as soon as a single reading isn't lower than 10 minutes
+            # ago let 1°F of drift on a cold grill repeatedly clear and re-raise
+            # this. Only a real recovery - back near set point, or well above the
+            # lowest point since the alert - clears it now.
+            recovered = (
+                grl > setpoint - FIRE_DYING_CLEAR_ABOVE_SETPOINT_DELTA_F
+                or grl >= self._fire_dying_low + FIRE_DYING_CLEAR_RECOVERY_DELTA_F
+            )
+            if recovered:
+                self._fire_dying_active = False
+                self._fire_dying_timer.reset()
+                self._fire_dying_low = None
+                events.append(AlertCleared("fire_dying", "Pit is rising again.", at))
 
         return events
 
@@ -709,6 +755,7 @@ class CookManager:
     ) -> list[CookEvent]:
         probe = self._probes[probe_id]
         value = status.food1_f if probe_id == "fd1" else status.food2_f
+        probe.last_value = value
 
         moved_events, moved = self._eval_probe_moved(at, probe, probe_id, value)
         events = [
@@ -740,7 +787,9 @@ class CookManager:
         ):
             return [], False
 
-        msg = f"{probe_id} dropped sharply - likely moved to another piece."
+        msg = (
+            f"{_probe_label(probe_id)} dropped sharply - likely moved to another piece."
+        )
         if probe_id == self._driving_probe:
             self._food_approaching_active = False
             self._food_done_active = False
@@ -763,7 +812,7 @@ class CookManager:
                 elapsed = at - probe.invalid_since
                 if elapsed >= FOOD_PROBE_LOST_DURATION:
                     probe.lost_active = True
-                    msg = f"{probe_id} reading lost."
+                    msg = f"{_probe_label(probe_id)} reading lost."
                     return [
                         AlertRaised(
                             f"food_probe_lost_{probe_id}",
@@ -780,12 +829,13 @@ class CookManager:
         probe.invalid_since = None
         if probe.lost_active:
             probe.lost_active = False
-            msg = f"{probe_id} reading restored."
+            msg = f"{_probe_label(probe_id)} reading restored."
             return [AlertCleared(f"food_probe_lost_{probe_id}", msg, at)]
         if probe.has_had_valid_reading and gap < FOOD_PROBE_LOST_DURATION and not moved:
+            label = _probe_label(probe_id)
             return [
                 ProbeEvent(
-                    probe_id, "reseated", f"{probe_id} briefly lost and recovered.", at
+                    probe_id, "reseated", f"{label} briefly lost and recovered.", at
                 )
             ]
         return []
@@ -805,40 +855,37 @@ class CookManager:
         ):
             return []
         probe.frozen_center_fired = True
-        msg = (
-            f"{probe_id} suggests the center may still be frozen - expect a "
-            "longer cook."
-        )
+        label = _probe_label(probe_id)
+        msg = f"{label} suggests the center may still be frozen - expect a longer cook."
         return [ProbeEvent(probe_id, "frozen_center", msg, at)]
 
     def _eval_food_approaching_done(
         self, at: datetime, status: SmobotStatus
     ) -> list[CookEvent]:
-        if self._target_f is None:
-            return []
         value = status.food1_f if self._driving_probe == "fd1" else status.food2_f
-        if value is None:
+        return self._eval_food_approaching_done_value(at, value)
+
+    def _eval_food_approaching_done_value(
+        self, at: datetime, value: int | None
+    ) -> list[CookEvent]:
+        """Shared by the per-reading eval and `set_driving_probe`/`set_target`."""
+        if self._target_f is None or value is None:
             return []
         events: list[CookEvent] = []
         target = self._target_f
+        label = _probe_label(self._driving_probe)
 
         if not self._food_done_active and value >= target:
             self._food_done_active = True
             self._food_approaching_active = True
-            events.append(
-                AlertRaised(
-                    "food_done",
-                    AlertLevel.CRITICAL,
-                    f"{self._driving_probe} reached target: {value}°F.",
-                    at,
-                )
-            )
+            # notes/phase3-wiring-brief.md 1c: temperature alone doesn't prove the
+            # meat is done (the brisket flat still resisted the probe at 195°F).
+            msg = f"{label} reached {target}°F. Check for tenderness."
+            events.append(AlertRaised("food_done", AlertLevel.CRITICAL, msg, at))
         elif self._food_done_active and value < target - FOOD_DONE_CLEAR_DELTA_F:
             self._food_done_active = False
             events.append(
-                AlertCleared(
-                    "food_done", f"{self._driving_probe} dropped back below target.", at
-                )
+                AlertCleared("food_done", f"{label} dropped back below target.", at)
             )
 
         if (
@@ -846,13 +893,9 @@ class CookManager:
             and value >= target - FOOD_APPROACHING_DELTA_F
         ):
             self._food_approaching_active = True
+            msg = f"{label} approaching target: {value}°F."
             events.append(
-                AlertRaised(
-                    "food_approaching",
-                    AlertLevel.TIME_SENSITIVE,
-                    f"{self._driving_probe} approaching target: {value}°F.",
-                    at,
-                )
+                AlertRaised("food_approaching", AlertLevel.TIME_SENSITIVE, msg, at)
             )
         elif (
             self._food_approaching_active
@@ -861,13 +904,53 @@ class CookManager:
         ):
             self._food_approaching_active = False
             events.append(
-                AlertCleared(
-                    "food_approaching",
-                    f"{self._driving_probe} moved away from target.",
-                    at,
-                )
+                AlertCleared("food_approaching", f"{label} moved away from target.", at)
             )
 
+        return events
+
+    def set_driving_probe(self, at: datetime, probe: str) -> list[CookEvent]:
+        """Change which probe drives "approaching"/"done" - e.g. moved at a wrap."""
+        if probe not in self._probes:
+            msg = f"unknown probe {probe!r}"
+            raise ValueError(msg)
+        if probe == self._driving_probe:
+            return []
+        self._driving_probe = probe
+        return self._reevaluate_food_alerts(at)
+
+    def set_target(self, at: datetime, target_f: int) -> list[CookEvent]:
+        """Change the driving probe's target temperature mid-cook."""
+        if target_f == self._target_f:
+            return []
+        self._target_f = target_f
+        return self._reevaluate_food_alerts(at)
+
+    def _reevaluate_food_alerts(self, at: datetime) -> list[CookEvent]:
+        """Clear approaching/done if stale, and allow a fresh alert for the change."""
+        if self._phase is not Phase.COOKING:
+            return []
+        was_approaching = self._food_approaching_active
+        was_done = self._food_done_active
+        self._food_approaching_active = False
+        self._food_done_active = False
+
+        value = self._probes[self._driving_probe].last_value
+        new_events = self._eval_food_approaching_done_value(at, value)
+        raised = {e.key for e in new_events if isinstance(e, AlertRaised)}
+
+        events: list[CookEvent] = []
+        if was_done and "food_done" not in raised:
+            events.append(
+                AlertCleared("food_done", "No longer at target after the change.", at)
+            )
+        if was_approaching and "food_approaching" not in raised:
+            events.append(
+                AlertCleared(
+                    "food_approaching", "No longer near target after the change.", at
+                )
+            )
+        events.extend(new_events)
         return events
 
     def _eval_rest_dropping(
@@ -896,6 +979,8 @@ class CookManager:
             if getattr(self, f"_{name}_active"):
                 setattr(self, f"_{name}_active", False)
                 getattr(self, f"_{name}_timer").reset()
+                if name == "fire_dying":
+                    self._fire_dying_low = None
                 events.append(AlertCleared(name, f"Cleared: {reason}.", at))
         return events
 
@@ -929,7 +1014,7 @@ class CookManager:
         self._rest_dropping_threshold_f = DEFAULT_REST_DROPPING_THRESHOLD_F
         self._manual_mode = False
         self._meat_on_prompted = False
-        self._meat_off_prompted = False
+        self._last_meat_off_prompt_at = None
 
         self._grl_history.reset()
         self._last_setpoint = None
@@ -942,6 +1027,7 @@ class CookManager:
         for name in _PIT_ALERT_ATTRS:
             setattr(self, f"_{name}_active", False)
             getattr(self, f"_{name}_timer").reset()
+        self._fire_dying_low = None
         self._food_approaching_active = False
         self._food_done_active = False
         self._rest_dropping_timer.reset()
@@ -949,3 +1035,108 @@ class CookManager:
 
         for probe in self._probes.values():
             probe.reset_for_new_cook()
+
+    # --- Save and restore --------------------------------------------------------
+    #
+    # Timers and trend history (poll-to-poll windows like the lid or set-point-change
+    # suppression, and the grl/probe trailing history) are deliberately NOT saved -
+    # they start empty and rebuild from the next few readings. What *is* saved is
+    # everything a restart could otherwise get wrong in a way that matters:
+    # `startup_settled` (without it, a pit that's already cold after a restart would
+    # never raise pit-too-cold/too-hot), which alerts are already active (so a
+    # restart doesn't re-send a notification for something the user already knows
+    # about), and `fire_dying`'s low-water-mark (so its new recovery check in 1b has
+    # something to compare against). `offline` is deliberately excluded - restoring
+    # `_last_success` is enough; the first contact after restore recomputes it.
+
+    def to_dict(self) -> dict[str, Any]:
+        """Return a JSON-safe snapshot, for HA's `Store`."""
+        return {
+            "version": _STATE_VERSION,
+            "phase": self._phase.value,
+            "meat": self._meat,
+            "weight_lb": self._weight_lb,
+            "piece_count": self._piece_count,
+            "driving_probe": self._driving_probe,
+            "target_f": self._target_f,
+            "rest_dropping_threshold_f": self._rest_dropping_threshold_f,
+            "manual_mode": self._manual_mode,
+            "meat_on_prompted": self._meat_on_prompted,
+            "last_meat_off_prompt_at": _to_iso(self._last_meat_off_prompt_at),
+            "startup_settled": self._startup_settled,
+            "last_success": _to_iso(self._last_success),
+            "fire_dying_low_f": self._fire_dying_low,
+            "active_alerts": sorted(self.active_alerts - {"offline"}),
+        }
+
+    @classmethod
+    def from_dict(
+        cls, data: dict[str, Any], *, offline_window: timedelta = OFFLINE_WINDOW
+    ) -> CookManager:
+        """
+        Restore a saved session; fall back to a fresh, idle manager on any problem.
+
+        Bad or unknown data must never stop the integration from loading.
+        """
+        try:
+            return cls._from_dict_unsafe(data, offline_window=offline_window)
+        except Exception:
+            _LOGGER.warning(
+                "Could not restore the saved Smobot cook session; starting idle",
+                exc_info=True,
+            )
+            return cls(offline_window=offline_window)
+
+    @classmethod
+    def _from_dict_unsafe(
+        cls, data: dict[str, Any], *, offline_window: timedelta
+    ) -> CookManager:
+        mgr = cls(offline_window=offline_window)
+        mgr._phase = Phase(data["phase"])
+        mgr._meat = data.get("meat")
+        weight_lb = data.get("weight_lb")
+        mgr._weight_lb = float(weight_lb) if weight_lb is not None else None
+        mgr._piece_count = int(data.get("piece_count", 1))
+
+        driving_probe = data.get("driving_probe", "fd1")
+        if driving_probe not in mgr._probes:
+            msg = f"bad driving_probe {driving_probe!r}"
+            raise ValueError(msg)
+        mgr._driving_probe = driving_probe
+
+        target_f = data.get("target_f")
+        mgr._target_f = int(target_f) if target_f is not None else None
+        mgr._rest_dropping_threshold_f = int(
+            data.get("rest_dropping_threshold_f", DEFAULT_REST_DROPPING_THRESHOLD_F)
+        )
+        mgr._manual_mode = bool(data.get("manual_mode", False))
+        mgr._meat_on_prompted = bool(data.get("meat_on_prompted", False))
+        mgr._last_meat_off_prompt_at = _from_iso(data.get("last_meat_off_prompt_at"))
+        mgr._startup_settled = bool(data.get("startup_settled", False))
+        mgr._last_success = _from_iso(data.get("last_success"))
+        fire_dying_low = data.get("fire_dying_low_f")
+        mgr._fire_dying_low = (
+            float(fire_dying_low) if fire_dying_low is not None else None
+        )
+        mgr._restore_active_alerts(data.get("active_alerts", []))
+        return mgr
+
+    def _restore_active_alerts(self, keys: list[str]) -> None:
+        active = set(keys)
+        for name in _PIT_ALERT_ATTRS:
+            setattr(self, f"_{name}_active", name in active)
+        self._food_approaching_active = "food_approaching" in active
+        self._food_done_active = "food_done" in active
+        self._rest_dropping_active = "rest_dropping" in active
+        for probe_id, probe in self._probes.items():
+            probe.lost_active = f"food_probe_lost_{probe_id}" in active
+            if probe.lost_active:
+                probe.has_had_valid_reading = True
+
+
+def _to_iso(value: datetime | None) -> str | None:
+    return value.isoformat() if value is not None else None
+
+
+def _from_iso(value: Any) -> datetime | None:
+    return datetime.fromisoformat(value) if value is not None else None
